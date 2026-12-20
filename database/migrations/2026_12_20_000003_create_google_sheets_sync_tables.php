@@ -8,17 +8,16 @@ return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create('onedrive_connections', function (Blueprint $table) {
+        Schema::create('google_sheets_connections', function (Blueprint $table) {
             $table->id();
             $table->string('connection_key')->unique();
-            $table->string('account_name')->nullable();
             $table->string('account_email')->nullable();
             $table->text('access_token')->nullable();
             $table->text('refresh_token')->nullable();
             $table->timestamp('token_expires_at')->nullable();
-            $table->string('drive_item_id')->nullable();
-            $table->string('workbook_name')->nullable();
-            $table->text('workbook_etag')->nullable();
+            $table->string('spreadsheet_id')->nullable();
+            $table->string('spreadsheet_title')->nullable();
+            $table->text('spreadsheet_url')->nullable();
             $table->string('oauth_state_hash', 64)->nullable();
             $table->timestamp('oauth_state_expires_at')->nullable();
             $table->text('oauth_code_verifier')->nullable();
@@ -30,7 +29,7 @@ return new class extends Migration
             $table->timestamps();
         });
 
-        Schema::create('onedrive_stock_states', function (Blueprint $table) {
+        Schema::create('google_sheets_stock_states', function (Blueprint $table) {
             $table->id();
             $table->foreignId('product_id')->unique()->constrained()->cascadeOnDelete();
             $table->unsignedInteger('inbound_total')->default(0);
@@ -44,7 +43,7 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::dropIfExists('onedrive_stock_states');
-        Schema::dropIfExists('onedrive_connections');
+        Schema::dropIfExists('google_sheets_stock_states');
+        Schema::dropIfExists('google_sheets_connections');
     }
 };

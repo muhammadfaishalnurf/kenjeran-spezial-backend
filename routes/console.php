@@ -5,7 +5,7 @@ use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schedule;
-use App\Services\OneDriveStockSyncService;
+use App\Services\GoogleSheetsStockSyncService;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
@@ -37,11 +37,11 @@ Artisan::command('pos:make-admin {email}', function (string $email) {
     return 0;
 })->purpose('Create or update a POS administrator');
 
-Artisan::command('pos:sync-onedrive', function (OneDriveStockSyncService $sync) {
+Artisan::command('pos:sync-google-sheets', function (GoogleSheetsStockSyncService $sync) {
     try {
         $result = $sync->runScheduled();
         if ($result === null) {
-            $this->info('OneDrive belum dikonfigurasi; sinkronisasi dilewati.');
+            $this->info('Google Sheets belum dikonfigurasi; sinkronisasi dilewati.');
 
             return 0;
         }
@@ -55,6 +55,6 @@ Artisan::command('pos:sync-onedrive', function (OneDriveStockSyncService $sync) 
 
         return 1;
     }
-})->purpose('Synchronize POS stock with the selected OneDrive workbook');
+})->purpose('Synchronize POS stock with the selected Google spreadsheet');
 
-Schedule::command('pos:sync-onedrive')->everyFiveMinutes();
+Schedule::command('pos:sync-google-sheets')->everyFiveMinutes();

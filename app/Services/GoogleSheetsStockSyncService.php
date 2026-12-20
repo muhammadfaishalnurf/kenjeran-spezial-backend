@@ -2,21 +2,20 @@
 
 namespace App\Services;
 
-use App\Models\OneDriveConnection;
-use App\Models\OneDriveStockState;
+use App\Models\GoogleSheetsConnection;
+use App\Models\GoogleSheetsStockState;
 use App\Models\Product;
 use App\Models\StockMovement;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
-use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Fill;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 
-class OneDriveStockSyncService
+class GoogleSheetsStockSyncService
 {
     private const STOCK_SHEET = 'Stock';
     private const META_SHEET = '__POS_META';
@@ -30,22 +29,22 @@ class OneDriveStockSyncService
         'Stok POS', 'Fingerprint Produk',
     ];
 
-    public function __construct(private readonly MicrosoftGraphClient $graph)
+    public function __construct(private readonly GoogleSheetsClient $google)
     {
     }
 
     public function run(): array
     {
-        $connection = OneDriveConnection::where('connection_key', 'primary')->first();
+        $connection = GoogleSheetsConnection::where('connection_key', 'primary')->first();
         if (! $connection || ! $connection->refresh_token) {
-            throw new MicrosoftGraphException('Hubungkan akun OneDrive terlebih dahulu.');
+            throw new GoogleSheetsException('Hubungkan akun Google terlebih dahulu.', 401);
         }
-        if (! $connection->drive_item_id) {
-            throw new MicrosoftGraphException('Pilih workbook .xlsx sebelum memulai sinkronisasi.');
+        if (! $connection->spreadsheet_id) {
+            throw new GoogleSheetsException('Masukkan URL Google Sheets sebelum memulai sinkronisasi.', 422);
         }
 
         $lockToken = (string) Str::uuid();
-        $locked = OneDriveConnection::query()
+        $locked = GoogleSheetsConnection::query()
             ->whereKey($connection->id)
             ->where(function ($query) {
                 $query->whereNull('sync_lock_expires_at')
@@ -58,42 +57,26 @@ class OneDriveStockSyncService
             ]);
 
         if (! $locked) {
-            throw new MicrosoftGraphException('Sinkronisasi OneDrive sedang berjalan. Tunggu lalu coba lagi.', 409);
+            throw new GoogleSheetsException('Sinkronisasi Google Sheets sedang berjalan. Tunggu lalu coba lagi.', 409);
         }
 
-        $temporaryFiles = [];
         try {
             $connection->refresh();
-            $item = $this->graph->getItem($connection, $connection->drive_item_id);
-            if (
-                empty($item['file'])
-                || strtolower(pathinfo($item['name'] ?? '', PATHINFO_EXTENSION)) !== 'xlsx'
-            ) {
-                throw new MicrosoftGraphException('File OneDrive terpilih bukan workbook .xlsx.');
-            }
-            if (empty($item['eTag'])) {
-                throw new MicrosoftGraphException('Microsoft Graph tidak memberikan eTag untuk validasi konflik.');
-            }
-
-            $contents = $this->graph->downloadItem($connection, $connection->drive_item_id);
-            $inputPath = tempnam(sys_get_temp_dir(), 'pos-onedrive-in-');
-            if ($inputPath === false) {
-                throw new MicrosoftGraphException('Tidak dapat menyiapkan file sementara untuk workbook.');
-            }
-            $temporaryFiles[] = $inputPath;
-            if (file_put_contents($inputPath, $contents) === false) {
-                throw new MicrosoftGraphException('Tidak dapat membaca salinan workbook sementara.');
-            }
-
-            $spreadsheet = IOFactory::load($inputPath);
+            $this->google->ensureStockSheets($connection, $connection->spreadsheet_id);
+            $inputValues = $this->readGoogleValues($connection, $connection->spreadsheet_id);
+            $inputFingerprint = $this->valuesFingerprint($inputValues);
+            $spreadsheet = $this->spreadsheetFromValues($inputValues);
             $stockSheet = $this->resolveStockSheet($spreadsheet);
             $metaSheet = $spreadsheet->getSheetByName(self::META_SHEET);
+            if ($metaSheet && $this->isBlankSheet($metaSheet)) {
+                $metaSheet = null;
+            }
             $products = $this->productSnapshot();
             $inspection = $this->inspectWorkbook($stockSheet, $metaSheet, $products);
 
             if ($inspection['conflicts'] !== []) {
-                throw new MicrosoftGraphException(
-                    'Konflik workbook: '.implode('; ', array_slice($inspection['conflicts'], 0, 5)),
+                throw new GoogleSheetsException(
+                    'Konflik spreadsheet: '.implode('; ', array_slice($inspection['conflicts'], 0, 5)),
                     409,
                 );
             }
@@ -102,29 +85,35 @@ class OneDriveStockSyncService
             $products = $this->productSnapshot();
             $this->writeWorkbook($spreadsheet, $stockSheet, $products);
 
-            $outputPath = tempnam(sys_get_temp_dir(), 'pos-onedrive-out-');
-            if ($outputPath === false) {
-                throw new MicrosoftGraphException('Tidak dapat menyiapkan file hasil sinkronisasi.');
+            $stockValues = $this->worksheetValues($stockSheet, 12);
+            $metaSheet = $spreadsheet->getSheetByName(self::META_SHEET);
+            if (! $metaSheet) {
+                throw new GoogleSheetsException('Sheet metadata sinkronisasi tidak ditemukan.', 500);
             }
-            $temporaryFiles[] = $outputPath;
-            IOFactory::createWriter($spreadsheet, 'Xlsx')->save($outputPath);
-            $output = file_get_contents($outputPath);
-            if ($output === false) {
-                throw new MicrosoftGraphException('Tidak dapat membaca hasil workbook.');
-            }
+            $metaValues = $this->worksheetValues($metaSheet, count(self::META_HEADERS));
 
             $this->saveCheckpoint($products);
-            $updatedItem = $this->graph->uploadItem(
-                $connection,
-                $connection->drive_item_id,
-                $item['eTag'],
-                $output,
-            );
+            $latestValues = $this->readGoogleValues($connection, $connection->spreadsheet_id);
+            if (! hash_equals($inputFingerprint, $this->valuesFingerprint($latestValues))) {
+                throw new GoogleSheetsException(
+                    'Spreadsheet berubah selama sinkronisasi; perubahan dipertahankan. Periksa stok lalu sinkronkan kembali.',
+                    409,
+                );
+            }
+
+            $this->google->updateValues($connection, $connection->spreadsheet_id, [
+                [
+                    'range' => "'".self::STOCK_SHEET."'!A1:L".count($stockValues),
+                    'values' => $stockValues,
+                ],
+                [
+                    'range' => "'".self::META_SHEET."'!A1:F".count($metaValues),
+                    'values' => $metaValues,
+                ],
+            ]);
             $finishedAt = now();
-            $message = 'Workbook berhasil disinkronkan.';
+            $message = 'Google Sheets berhasil disinkronkan.';
             $connection->forceFill([
-                'workbook_name' => $updatedItem['name'] ?? $item['name'],
-                'workbook_etag' => $updatedItem['eTag'] ?? null,
                 'last_status' => 'success',
                 'last_message' => $message,
                 'last_synced_at' => $finishedAt,
@@ -135,10 +124,10 @@ class OneDriveStockSyncService
                 'status' => 'success',
                 'message' => $message,
                 'finished_at' => $finishedAt->toIso8601String(),
-                'workbook_name' => $connection->workbook_name,
+                'spreadsheet_title' => $connection->spreadsheet_title,
             ];
         } catch (\Throwable $error) {
-            $status = $error instanceof MicrosoftGraphException && in_array($error->status, [409, 412], true)
+            $status = $error instanceof GoogleSheetsException && $error->status === 409
                 ? 'conflict'
                 : 'failed';
             $finishedAt = now();
@@ -151,7 +140,7 @@ class OneDriveStockSyncService
 
             throw $error;
         } finally {
-            OneDriveConnection::query()
+            GoogleSheetsConnection::query()
                 ->whereKey($connection->id)
                 ->where('sync_lock_token', $lockToken)
                 ->update([
@@ -159,22 +148,110 @@ class OneDriveStockSyncService
                     'sync_lock_expires_at' => null,
                     'updated_at' => now(),
                 ]);
-            foreach ($temporaryFiles as $path) {
-                if (is_file($path)) {
-                    unlink($path);
-                }
-            }
         }
     }
 
     public function runScheduled(): ?array
     {
-        $connection = OneDriveConnection::where('connection_key', 'primary')->first();
-        if (! $connection || ! $connection->refresh_token || ! $connection->drive_item_id) {
+        $connection = GoogleSheetsConnection::where('connection_key', 'primary')->first();
+        if (! $connection || ! $connection->refresh_token || ! $connection->spreadsheet_id) {
             return null;
         }
 
         return $this->run();
+    }
+
+    private function readGoogleValues(GoogleSheetsConnection $connection, string $spreadsheetId): array
+    {
+        return [
+            'stock' => $this->google->getValues($connection, $spreadsheetId, "'".self::STOCK_SHEET."'!A:L"),
+            'meta' => $this->google->getValues($connection, $spreadsheetId, "'".self::META_SHEET."'!A:F"),
+        ];
+    }
+
+    private function spreadsheetFromValues(array $values): Spreadsheet
+    {
+        $spreadsheet = new Spreadsheet();
+        $stockSheet = $spreadsheet->getActiveSheet();
+        $stockSheet->setTitle(self::STOCK_SHEET);
+        $metaSheet = $spreadsheet->createSheet();
+        $metaSheet->setTitle(self::META_SHEET);
+
+        $this->populateSheet($stockSheet, $values['stock'] ?? []);
+        $this->populateSheet($metaSheet, $values['meta'] ?? []);
+
+        return $spreadsheet;
+    }
+
+    private function populateSheet(Worksheet $sheet, array $rows): void
+    {
+        foreach ($rows as $rowIndex => $row) {
+            foreach ($row as $columnIndex => $value) {
+                if ($value === null || $value === '') {
+                    continue;
+                }
+
+                $coordinate = Coordinate::stringFromColumnIndex($columnIndex + 1).($rowIndex + 1);
+                if (is_string($value)) {
+                    $sheet->setCellValueExplicit($coordinate, $value, DataType::TYPE_STRING);
+                } else {
+                    $sheet->setCellValue($coordinate, $value);
+                }
+            }
+        }
+    }
+
+    private function worksheetValues(Worksheet $sheet, int $columnCount): array
+    {
+        $lastColumn = Coordinate::stringFromColumnIndex($columnCount);
+        $lastRow = max(1, $sheet->getHighestDataRow());
+        $rows = $sheet->rangeToArray(
+            "A1:{$lastColumn}{$lastRow}",
+            null,
+            false,
+            false,
+            false,
+        );
+
+        return array_map(
+            fn (array $row) => array_map(
+                fn ($value) => $value === null ? '' : $value,
+                array_slice(array_pad($row, $columnCount, ''), 0, $columnCount),
+            ),
+            $rows,
+        );
+    }
+
+    private function valuesFingerprint(array $values): string
+    {
+        $normalized = [
+            $this->normalizeGrid($values['stock'] ?? [], 12),
+            $this->normalizeGrid($values['meta'] ?? [], count(self::META_HEADERS)),
+        ];
+
+        return hash('sha256', json_encode(
+            $normalized,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR,
+        ));
+    }
+
+    private function normalizeGrid(array $rows, int $columnCount): array
+    {
+        $grid = [];
+        foreach ($rows as $row) {
+            $normalizedRow = [];
+            for ($column = 0; $column < $columnCount; $column++) {
+                $value = $row[$column] ?? null;
+                $normalizedRow[] = $value === '' ? null : $value;
+            }
+            $grid[] = $normalizedRow;
+        }
+
+        while ($grid !== [] && ! array_filter(end($grid), fn ($value) => $value !== null)) {
+            array_pop($grid);
+        }
+
+        return $grid;
     }
 
     private function resolveStockSheet(Spreadsheet $spreadsheet): Worksheet
@@ -187,7 +264,7 @@ class OneDriveStockSyncService
                 return $sheet;
             }
             if ($this->readHeaders($sheet) !== self::HEADERS) {
-                throw new MicrosoftGraphException("Header sheet 'Stock' tidak sesuai template POS.");
+                throw new GoogleSheetsException("Header sheet 'Stock' tidak sesuai template POS.", 409);
             }
 
             return $sheet;
@@ -206,7 +283,7 @@ class OneDriveStockSyncService
             return $active;
         }
 
-        throw new MicrosoftGraphException("Sheet 'Stock' tidak ditemukan; buat sheet Stock dengan header template POS.");
+        throw new GoogleSheetsException("Sheet 'Stock' tidak ditemukan; buat sheet Stock dengan header template POS.", 409);
     }
 
     private function inspectWorkbook(Worksheet $sheet, ?Worksheet $metaSheet, array $products): array
@@ -238,7 +315,7 @@ class OneDriveStockSyncService
             }
         }
 
-        $stateByProduct = OneDriveStockState::query()->get()->keyBy('product_id');
+        $stateByProduct = GoogleSheetsStockState::query()->get()->keyBy('product_id');
         $seen = [];
         $movements = [];
         $conflicts = [];
@@ -285,7 +362,7 @@ class OneDriveStockSyncService
                     $sheet->getCell("G{$row}")->getValue(),
                     $sheet->getCell("H{$row}")->getValue(),
                 ]);
-            } catch (MicrosoftGraphException $error) {
+            } catch (GoogleSheetsException $error) {
                 $conflicts[] = $error->getMessage();
                 continue;
             }
@@ -294,7 +371,7 @@ class OneDriveStockSyncService
             $saved = $meta[$code] ?? null;
             $productFingerprint = $this->productFingerprint($product);
             if (! $state && $saved && hash_equals($saved['fingerprint'], $fingerprint)) {
-                $state = new OneDriveStockState([
+                $state = new GoogleSheetsStockState([
                     'product_id' => $product['id'],
                     'inbound_total' => $saved['inbound'],
                     'outbound_total' => $saved['outbound'],
@@ -390,14 +467,14 @@ class OneDriveStockSyncService
         DB::transaction(function () use ($movements) {
             foreach ($movements as $movement) {
                 $product = Product::query()->whereKey($movement['product_id'])->lockForUpdate()->firstOrFail();
-                $state = OneDriveStockState::query()
+                $state = GoogleSheetsStockState::query()
                     ->where('product_id', $product->id)
                     ->lockForUpdate()
                     ->firstOrFail();
 
                 $quantityChanges = [
-                    ['delta' => $movement['inbound_delta'], 'type' => 'in', 'reason' => 'Perubahan dari Excel (barang masuk)'],
-                    ['delta' => -$movement['outbound_delta'], 'type' => 'out', 'reason' => 'Perubahan dari Excel (barang keluar)'],
+                    ['delta' => $movement['inbound_delta'], 'type' => 'in', 'reason' => 'Perubahan dari Google Sheets (barang masuk)'],
+                    ['delta' => -$movement['outbound_delta'], 'type' => 'out', 'reason' => 'Perubahan dari Google Sheets (barang keluar)'],
                 ];
                 foreach ($quantityChanges as $change) {
                     if ($change['delta'] === 0) {
@@ -407,14 +484,14 @@ class OneDriveStockSyncService
                     $targetTotal = $direction === 'in'
                         ? $movement['inbound_total']
                         : $movement['outbound_total'];
-                    $eventId = hash('sha256', "onedrive:{$product->id}:{$direction}:{$targetTotal}");
+                    $eventId = hash('sha256', "google-sheets:{$product->id}:{$direction}:{$targetTotal}");
                     if (StockMovement::where('event_uuid', $eventId)->exists()) {
                         continue;
                     }
                     $before = (int) $product->stock;
                     $after = $before + $change['delta'];
                     if ($after < 0) {
-                        throw new MicrosoftGraphException("Barang Keluar kode {$movement['code']} menghasilkan stok negatif.", 409);
+                        throw new GoogleSheetsException("Barang Keluar kode {$movement['code']} menghasilkan stok negatif.", 409);
                     }
                     $version = (int) $product->stock_version + 1;
                     $product->update(['stock' => $after, 'stock_version' => $version]);
@@ -545,7 +622,7 @@ class OneDriveStockSyncService
     {
         DB::transaction(function () use ($products) {
             foreach ($products as $product) {
-                OneDriveStockState::updateOrCreate(
+                GoogleSheetsStockState::updateOrCreate(
                     ['product_id' => $product['id']],
                     [
                         'inbound_total' => $product['inbound_total'],
@@ -619,7 +696,7 @@ class OneDriveStockSyncService
     private function nonNegativeInt(mixed $value, string $code): int
     {
         if (is_bool($value) || ! is_numeric($value) || (float) $value < 0 || floor((float) $value) !== (float) $value) {
-            throw new MicrosoftGraphException("Kode {$code}: jumlah stok/counter harus bilangan bulat non-negatif.", 409);
+            throw new GoogleSheetsException("Kode {$code}: jumlah stok/counter harus bilangan bulat non-negatif.", 409);
         }
 
         return (int) $value;
