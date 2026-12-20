@@ -52,13 +52,8 @@ class GoogleSheetsClient
             'code_verifier' => Crypt::decryptString($connection->oauth_code_verifier),
         ]);
         $this->storeTokens($connection, $tokens);
-        $connection->forceFill([
-            'oauth_state_hash' => null,
-            'oauth_state_expires_at' => null,
-            'oauth_code_verifier' => null,
-        ])->save();
 
-        $profile = Http::withToken(Crypt::decryptString($connection->access_token))
+        $profile = Http::withToken(Crypt::decryptString((string) $connection->access_token))
             ->acceptJson()
             ->timeout(20)
             ->get('https://openidconnect.googleapis.com/v1/userinfo');
@@ -66,6 +61,9 @@ class GoogleSheetsClient
         $email = $profile->json('email');
         $connection->forceFill([
             'account_email' => is_string($email) ? $email : null,
+            'oauth_state_hash' => null,
+            'oauth_state_expires_at' => null,
+            'oauth_code_verifier' => null,
         ])->save();
     }
 
@@ -97,7 +95,10 @@ class GoogleSheetsClient
             || strtolower($parts['host'] ?? '') !== 'docs.google.com'
             || ! preg_match('~^/spreadsheets/d/([A-Za-z0-9_-]+)(?:/|$)~', $parts['path'] ?? '', $matches)
         ) {
-            throw new GoogleSheetsException('Masukkan URL Google Sheets yang valid, misalnya https://docs.google.com/spreadsheets/d/ID/edit.', 422);
+            throw new GoogleSheetsException(
+                'Masukkan URL Google Sheets yang valid, misalnya https://docs.google.com/spreadsheets/d/ID/edit.',
+                422,
+            );
         }
 
         return $matches[1];
@@ -108,14 +109,14 @@ class GoogleSheetsClient
         return $this->requestJson(
             'GET',
             '/spreadsheets/'.rawurlencode($spreadsheetId).'?'.http_build_query([
-                'fields' => 'spreadsheetId,properties(title),sheets(properties(sheetId,title,hidden))',
+                'fields' => 'spreadsheetId,properties(title),sheets(properties(sheetId,title))',
             ]),
             null,
             $connection,
         );
     }
 
-    public function ensureStockSheets(GoogleSheetsConnection $connection, string $spreadsheetId): void
+    public function ensureStockSheet(GoogleSheetsConnection $connection, string $spreadsheetId): void
     {
         $spreadsheet = $this->getSpreadsheetMetadata($connection, $spreadsheetId);
         $sheets = $spreadsheet['sheets'] ?? [];
@@ -127,15 +128,14 @@ class GoogleSheetsClient
             }
         }
 
-        $requests = [];
-        if (! isset($byTitle['Stock'])) {
-            $renameDefault = count($byTitle) === 1 && isset($byTitle['Sheet1']);
-            if ($renameDefault) {
-                $defaultValues = $this->getValues($connection, $spreadsheetId, 'Sheet1!A:Z');
-                $renameDefault = $defaultValues === [];
-            }
+        if (isset($byTitle['Stock'])) {
+            return;
+        }
 
-            if ($renameDefault) {
+        $requests = [];
+        if (count($byTitle) === 1 && isset($byTitle['Sheet1'])) {
+            $defaultValues = $this->getValues($connection, $spreadsheetId, 'Sheet1!A:Z');
+            if ($defaultValues === []) {
                 $requests[] = [
                     'updateSheetProperties' => [
                         'properties' => [
@@ -145,36 +145,19 @@ class GoogleSheetsClient
                         'fields' => 'title',
                     ],
                 ];
-            } else {
-                throw new GoogleSheetsException(
-                    "Tab 'Stock' tidak ditemukan. Ganti nama tab data stok menjadi 'Stock' sebelum sinkronisasi.",
-                    409,
-                );
             }
         }
 
-        if (! isset($byTitle['__POS_META'])) {
-            $requests[] = ['addSheet' => ['properties' => ['title' => '__POS_META', 'hidden' => true]]];
-        } elseif (! ($byTitle['__POS_META']['hidden'] ?? false)) {
-            $requests[] = [
-                'updateSheetProperties' => [
-                    'properties' => [
-                        'sheetId' => $byTitle['__POS_META']['sheetId'],
-                        'hidden' => true,
-                    ],
-                    'fields' => 'hidden',
-                ],
-            ];
+        if ($requests === []) {
+            $requests[] = ['addSheet' => ['properties' => ['title' => 'Stock']]];
         }
 
-        if ($requests !== []) {
-            $this->requestJson(
-                'POST',
-                '/spreadsheets/'.rawurlencode($spreadsheetId).':batchUpdate',
-                ['requests' => $requests],
-                $connection,
-            );
-        }
+        $this->requestJson(
+            'POST',
+            '/spreadsheets/'.rawurlencode($spreadsheetId).':batchUpdate',
+            ['requests' => $requests],
+            $connection,
+        );
     }
 
     public function getValues(
@@ -195,17 +178,21 @@ class GoogleSheetsClient
         return is_array($data['values'] ?? null) ? $data['values'] : [];
     }
 
-    public function updateValues(
+    public function updateStockValues(
         GoogleSheetsConnection $connection,
         string $spreadsheetId,
-        array $data,
+        array $values,
     ): void {
         $this->requestJson(
             'POST',
             '/spreadsheets/'.rawurlencode($spreadsheetId).'/values:batchUpdate',
             [
                 'valueInputOption' => 'RAW',
-                'data' => $data,
+                'data' => [[
+                    'range' => 'Stock!A1:L'.count($values),
+                    'majorDimension' => 'ROWS',
+                    'values' => $values,
+                ]],
             ],
             $connection,
         );
@@ -251,7 +238,7 @@ class GoogleSheetsClient
         ]);
         $this->storeTokens($connection, $tokens);
 
-        return Crypt::decryptString($connection->access_token);
+        return Crypt::decryptString((string) $connection->access_token);
     }
 
     private function requestTokens(array $credentials): array
@@ -279,7 +266,10 @@ class GoogleSheetsClient
         $refreshToken = $tokens['refresh_token']
             ?? ($connection->refresh_token ? Crypt::decryptString($connection->refresh_token) : null);
         if (! is_string($refreshToken) || $refreshToken === '') {
-            throw new GoogleSheetsException('Google tidak memberikan refresh token. Cabut izin aplikasi di akun Google lalu hubungkan kembali.', 401);
+            throw new GoogleSheetsException(
+                'Google tidak memberikan refresh token. Cabut izin aplikasi di akun Google lalu hubungkan kembali.',
+                401,
+            );
         }
 
         $connection->forceFill([

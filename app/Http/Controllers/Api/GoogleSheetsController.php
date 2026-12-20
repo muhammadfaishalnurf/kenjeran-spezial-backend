@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\GoogleSheetsConnection;
-use App\Models\GoogleSheetsStockState;
 use App\Services\GoogleSheetsClient;
 use App\Services\GoogleSheetsException;
 use App\Services\GoogleSheetsStockSyncService;
@@ -102,13 +101,6 @@ class GoogleSheetsController extends Controller
                 return false;
             }
 
-            if (
-                filled($lockedConnection->spreadsheet_id)
-                && $lockedConnection->spreadsheet_id !== $spreadsheetId
-            ) {
-                GoogleSheetsStockState::query()->delete();
-            }
-
             $lockedConnection->forceFill([
                 'spreadsheet_id' => $spreadsheetId,
                 'spreadsheet_title' => $title,
@@ -122,7 +114,9 @@ class GoogleSheetsController extends Controller
         });
 
         if (! $selected) {
-            return response()->json(['message' => 'Tunggu sinkronisasi yang sedang berjalan selesai sebelum mengganti spreadsheet.'], 409);
+            return response()->json([
+                'message' => 'Tunggu sinkronisasi yang sedang berjalan selesai sebelum mengganti spreadsheet.',
+            ], 409);
         }
 
         return response()->json([
@@ -147,7 +141,9 @@ class GoogleSheetsController extends Controller
         } catch (\Throwable $error) {
             report($error);
 
-            return response()->json(['message' => 'Sinkronisasi Google Sheets gagal. Periksa status terakhir dan coba lagi.'], 500);
+            return response()->json([
+                'message' => 'Sinkronisasi Google Sheets gagal. Periksa status terakhir dan coba lagi.',
+            ], 500);
         }
     }
 
@@ -155,7 +151,10 @@ class GoogleSheetsController extends Controller
     {
         $disconnected = DB::transaction(function () use ($google) {
             $connection = $this->connection();
-            $connection = GoogleSheetsConnection::query()->whereKey($connection->id)->lockForUpdate()->firstOrFail();
+            $connection = GoogleSheetsConnection::query()
+                ->whereKey($connection->id)
+                ->lockForUpdate()
+                ->firstOrFail();
             if ($connection->sync_lock_expires_at?->isFuture()) {
                 return false;
             }
@@ -166,7 +165,9 @@ class GoogleSheetsController extends Controller
         });
 
         if (! $disconnected) {
-            return response()->json(['message' => 'Tunggu sinkronisasi yang sedang berjalan selesai sebelum melepas akun Google.'], 409);
+            return response()->json([
+                'message' => 'Tunggu sinkronisasi yang sedang berjalan selesai sebelum melepas akun Google.',
+            ], 409);
         }
 
         return response()->json(['message' => 'Akun Google berhasil dilepas.']);
