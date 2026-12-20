@@ -10,7 +10,9 @@ RUN apt-get update \
         libxml2-dev \
         libzip-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
+    && docker-php-source extract \
     && docker-php-ext-install dom \
+    && install -D /usr/src/php/ext/dom/dom_ce.h /usr/local/include/php/ext/dom/dom_ce.h \
     && docker-php-ext-install -j"$(nproc)" \
         curl \
         gd \
@@ -21,6 +23,7 @@ RUN apt-get update \
         xmlreader \
         xmlwriter \
         zip \
+    && docker-php-source delete \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
