@@ -10,9 +10,9 @@ RUN apt-get update \
         libxml2-dev \
         libzip-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
+    && docker-php-ext-install dom \
     && docker-php-ext-install -j"$(nproc)" \
         curl \
-        dom \
         gd \
         mbstring \
         pdo_mysql \
