@@ -11,8 +11,8 @@ RUN apt-get update \
         libzip-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
     && docker-php-source extract \
-    && docker-php-ext-install dom \
     && install -D /usr/src/php/ext/dom/dom_ce.h /usr/local/include/php/ext/dom/dom_ce.h \
+    && docker-php-ext-install dom \
     && docker-php-ext-install -j"$(nproc)" \
         curl \
         gd \
